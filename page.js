@@ -1,8 +1,6 @@
 import { check, cannotCheckLayer, firstBlocking, waitsForPhoneRead, GRAPH_ORIGIN, GRAPH_VERSION } from './engine.js';
 import { RECORDED_EXAMPLE } from './example.js';
 
-const ISSUES_URL = 'https://github.com/CyberNative-AI/whatsapp-webhook-check/issues/new';
-const PAGE_VERSION = '1.0.0';
 const PHONE_FIELDS = 'display_phone_number,verified_name,status,platform_type,code_verification_status,webhook_configuration';
 
 const byId = id => document.getElementById(id);
@@ -10,8 +8,6 @@ const form = byId('check-form');
 const results = byId('results');
 const summary = byId('summary');
 const fixBox = byId('fix');
-const feedback = byId('feedback');
-const repair = byId('repair');
 const formError = byId('form-error');
 const sample = byId('sample-result');
 const path = byId('path');
@@ -126,31 +122,9 @@ function fixParts(fix) {
 
 function verdictFor(layers) {
   const blocking = firstBlocking(layers);
-  if (blocking?.status === 'fail') return { blocking, title: `Broken at layer ${blocking.id}: ${blocking.name}`, short: `layer ${blocking.id} broken` };
-  if (blocking) return { blocking, title: `Cannot check layer ${blocking.id}: ${blocking.name}`, short: `layer ${blocking.id} cannot check` };
-  return { blocking: null, title: 'No broken layer found in what could be checked', short: 'no broken layer found' };
-}
-
-function feedbackUrl(found, layers, verdict) {
-  const statuses = layers.map(item => `${item.id} ${statusOf(item)[1].toLowerCase()}`).join(' · ');
-  const body = [
-    `**Did the check find your problem?** ${found ? 'Yes' : 'No'}`,
-    `**Result:** ${verdict.title}`,
-    `**Layers:** ${statuses}`,
-    '',
-    '**What fixed it, or what was really wrong (optional):**',
-    '',
-    '',
-    '**n8n Cloud or self-hosted (optional):**',
-    '',
-    '',
-    '_This issue is public. Please do not paste tokens, app secrets, or IDs you want to keep private._',
-    `_Page version ${PAGE_VERSION}_`,
-  ].join('\n');
-  const url = new URL(ISSUES_URL);
-  url.searchParams.set('title', `Check result: ${found ? 'found' : 'did not find'} my problem (${verdict.short})`);
-  url.searchParams.set('body', body);
-  return url.href;
+  if (blocking?.status === 'fail') return { blocking, title: `Broken at layer ${blocking.id}: ${blocking.name}` };
+  if (blocking) return { blocking, title: `Cannot check layer ${blocking.id}: ${blocking.name}` };
+  return { blocking: null, title: 'No broken layer found in what could be checked' };
 }
 
 // The signal path: one machined segment per layer, marked with the engine's status. Each segment links to its row.
@@ -238,16 +212,9 @@ function render(layers, recorded = false) {
     }
     results.append(row);
   }
-
-  byId('feedback-yes').href = feedbackUrl(true, layers, verdict);
-  byId('feedback-no').href = feedbackUrl(false, layers, verdict);
-  feedback.hidden = false;
-  repair.hidden = false;
-  // A recorded example is not the visitor's setup: no feedback issue or repair offer for it.
-  if (recorded) { feedback.hidden = true; repair.hidden = true; }
 }
 
-// Back to the neutral result: unmarked path, no verdict, fix, rows, tag, feedback or repair offer.
+// Back to the neutral result: unmarked path, no verdict, fix, rows or tag.
 function clearResult(message) {
   summary.classList.add('empty');
   summary.textContent = message;
@@ -256,8 +223,6 @@ function clearResult(message) {
   path.replaceChildren(idlePath.cloneNode(true));
   delete summary.closest('.result').dataset.state;
   byId('recorded-tag').hidden = true;
-  feedback.hidden = true;
-  repair.hidden = true;
 }
 
 function showError(message, field) {

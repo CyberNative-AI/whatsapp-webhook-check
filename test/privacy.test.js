@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import { check, firstBlocking } from '../engine.js';
 
 const fixture = JSON.parse(await readFile(new URL('../fixtures/cases.json', import.meta.url)))[0].input;
 const bodyForPath = (path, wabaApps, phone = fixture.responses.phone) => {
@@ -19,25 +20,16 @@ const STATIC_FILES = ['index.html', 'page.js', 'engine.js', 'example.js', 'style
 const TYPES = { html: 'text/html', js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', woff2: 'font/woff2' };
 const ALL_CLEAR = 'No broken layer found in what could be checked';
 
-// Leak control: FEEDBACK_LEAK_CONTROL=1 serves a page.js that appends the pasted callback URL to the
-// feedback issue body. The feedback canary tests below must then fail.
-const LEAK_TARGET = "url.searchParams.set('body', body);";
-// Repair leak control: REPAIR_LEAK_CONTROL=1 serves a page.js that appends the pasted callback URL to the
-// repair mailto when a result is shown. The repair canary assertions below must then fail.
-const REPAIR_LEAK_TARGET = '  repair.hidden = false;\n';
+// Leak control: LEAK_CONTROL=1 serves a page.js that adds a link carrying the WhatsApp Business Account ID to each
+// result. The verdict-path tests below must then fail.
+const LEAK_TARGET = '  for (const item of layers) {\n';
 async function servedSource(file) {
   const content = await readFile(new URL(`../${file}`, import.meta.url));
   if (file !== 'page.js') return content;
-  let source = content.toString('utf8');
-  if (process.env.FEEDBACK_LEAK_CONTROL === '1') {
-    assert.ok(source.includes(LEAK_TARGET), 'leak control mutation target exists');
-    source = source.replace(LEAK_TARGET, "url.searchParams.set('body', `${body}\\n${byId('callback-url').value}`);");
-  }
-  if (process.env.REPAIR_LEAK_CONTROL === '1') {
-    assert.ok(source.includes(REPAIR_LEAK_TARGET), 'repair leak control mutation target exists');
-    source = source.replace(REPAIR_LEAK_TARGET, `${REPAIR_LEAK_TARGET}  byId('repair-mail').href += encodeURIComponent(\`\\n\${byId('callback-url').value}\`);\n`);
-  }
-  return source;
+  const source = content.toString('utf8');
+  if (process.env.LEAK_CONTROL !== '1') return source;
+  assert.ok(source.includes(LEAK_TARGET), 'leak control mutation target exists');
+  return source.replace(LEAK_TARGET, `  const leak = el('a', '', 'x'); leak.href = \`https://example.org/?u=\${encodeURIComponent(byId('waba-id').value)}\`; fixBox.append(leak);\n${LEAK_TARGET}`);
 }
 
 let server;
@@ -64,9 +56,8 @@ test.after(async () => {
   await new Promise(resolve => server?.close(resolve));
 });
 
-async function newPage(wabaApps = fixture.responses.wabaApps, callbackUrl = 'https://n8n.example.com/webhook/abc', phone = fixture.responses.phone) {
-  const context = await browser.newContext();
-  const page = await context.newPage();
+// Records every storage and cookie write, including one the page later removes.
+async function recordStorage(page) {
   await page.addInitScript(() => {
     window.__storageWrites = [];
     const original = Storage.prototype.setItem;
@@ -81,6 +72,12 @@ async function newPage(wabaApps = fixture.responses.wabaApps, callbackUrl = 'htt
       set(value) { window.__storageWrites.push(['cookie', value]); return cookie.set.call(document, value); },
     });
   });
+}
+
+async function newPage(wabaApps = fixture.responses.wabaApps, callbackUrl = 'https://n8n.example.com/webhook/abc', phone = fixture.responses.phone) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await recordStorage(page);
   const external = [];
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
@@ -209,32 +206,6 @@ test('a custom webhook path shows a warning and the check continues', async () =
   } finally { await context.close(); }
 });
 
-test('feedback links open a pre-filled public issue carrying no IDs, URL, or token', async () => {
-  const { context, page } = await newPage({ data: [] });
-  try {
-    const requests = [];
-    page.on('request', request => requests.push(request.url()));
-    assert.equal(await page.isVisible('#feedback'), false, 'no feedback prompt before a result');
-    await page.getByLabel('Use a token (GET only)').check();
-    await page.fill('#user-token', 'test-user-token');
-    await page.getByRole('button', { name: 'Find the broken layer' }).click();
-    await page.getByText('Broken at layer 2', { exact: false }).waitFor();
-    assert.equal(await page.getByText('Did this find your problem?').isVisible(), true);
-    for (const [id, answer] of [['#feedback-yes', 'Yes'], ['#feedback-no', 'No']]) {
-      const href = await page.getAttribute(id, 'href');
-      const url = new URL(href);
-      assert.equal(`${url.origin}${url.pathname}`, 'https://github.com/CyberNative-AI/whatsapp-webhook-check/issues/new');
-      assert.equal(await page.getAttribute(id, 'target'), '_blank');
-      const text = `${url.searchParams.get('title')}\n${url.searchParams.get('body')}`;
-      assert.match(text, new RegExp(`Did the check find your problem\\?\\*\\* ${answer}`));
-      assert.match(text, /Broken at layer 2: WABA app link/);
-      for (const secret of ['1001', '2002', '3003', 'n8n.example.com', 'webhook/abc', 'test-user-token', 'Example App']) assert.ok(!text.includes(secret), `${secret} leaked into the issue`);
-    }
-    assert.ok(requests.every(url => !url.startsWith('https://github.com')), 'showing the links sends nothing to GitHub');
-    await assertNoStorage(page, context);
-  } finally { await context.close(); }
-});
-
 test('token mode: a phone override is read in the same 3 GETs and its removal is shown, never sent', async () => {
   const phone = { ...fixture.responses.phone, webhook_configuration: { phone_number: 'https://override.example.org/phone-webhook', application: 'https://n8n.example.com/webhook/abc' } };
   const { context, page, external } = await newPage(fixture.responses.wabaApps, 'https://n8n.example.com/webhook/abc', phone);
@@ -296,8 +267,8 @@ test('token mode: with both overrides elsewhere, the first broken layer is 4 and
   } finally { await context.close(); }
 });
 
-// Feedback canaries: every verdict path, in both modes, with distinctive synthetic inputs.
-// The prefilled issue may hold only fixed text; none of these values may reach it, raw, decoded or encoded.
+// Verdict-path canaries: every path, in both modes, with distinctive synthetic inputs.
+// None of these values may reach a link, raw, decoded or encoded, except account IDs in links to Meta's Explorer.
 const C = {
   token: 'EAAtestSECRET7731', waba: '998877665544332', app: '887766554433221', phone: '776655443322110', other: '665544332211009',
   tel: '+15550001234', telSpaced: '+1 555 000 1234', appName: 'CanaryAppLeakco', biz: 'CanaryBizName',
@@ -318,45 +289,50 @@ const canaryCases = allFixtures.map(item => {
     for (const key of keys.slice(0, -1)) cursor = cursor[key];
     cursor[keys.at(-1)] = value;
   }
-  return { name: item.name, input: canaryInput(input) };
+  return { name: item.name, input: canaryInput(input), expected: canaryInput(item.expected) };
 });
 const healthy = canaryInput(fixture);
 canaryCases.push(
-  { name: 'custom path warning', input: { ...healthy, callbackUrl: `https://${C.host}/hooks/abc` } },
-  { name: 'layer 3 Graph error', input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', type: 'OAuthException', code: 190 } } } } },
-  { name: 'layer 3 invalid JSON', input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: `{not json ${C.waba}` } } },
-  { name: 'layer 3 error and broken phone', input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', code: 100 } }, wabaPhones: { data: [{ id: C.other, display_phone_number: C.telSpaced }] } } } },
-  { name: 'layer 3 error and phone override', input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', code: 190 } }, phone: { ...healthy.responses.phone, webhook_configuration: { phone_number: `https://${C.overrideHost}/phone`, whatsapp_business_account: `https://${C.overrideHost}/waba`, application: C.callback } } } } },
+  { name: 'custom path warning', expected: { id: 3, message: 'App callback_url differs' }, input: { ...healthy, callbackUrl: `https://${C.host}/hooks/abc` } },
+  { name: 'layer 3 Graph error', expected: { id: null }, input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', type: 'OAuthException', code: 190 } } } } },
+  { name: 'layer 3 invalid JSON', expected: { id: null }, input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: `{not json ${C.waba}` } } },
+  { name: 'layer 3 error and broken phone', expected: { id: 4, message: 'Phone number is not in the supplied WABA' }, input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', code: 100 } }, wabaPhones: { data: [{ id: C.other, display_phone_number: C.telSpaced }] } } } },
+  { name: 'layer 3 error and phone override', expected: { id: 4, message: `override URL, https://${C.overrideHost}/phone` }, input: { ...healthy, responses: { ...healthy.responses, appSubscriptions: { error: { message: 'x', code: 190 } }, phone: { ...healthy.responses.phone, webhook_configuration: { phone_number: `https://${C.overrideHost}/phone`, whatsapp_business_account: `https://${C.overrideHost}/waba`, application: C.callback } } } } },
 );
 
-function feedbackLeaks(href) {
-  const url = new URL(href);
-  const forms = [href, decodeURIComponent(href), `${url.searchParams.get('title')}\n${url.searchParams.get('body')}`];
+function linkLeaks(href) {
+  const forms = [href];
+  try { forms.push(decodeURIComponent(href)); } catch { /* not percent-encoded text */ }
   const found = [];
   for (const value of Object.values(C)) {
     for (const needle of [value, encodeURIComponent(value), encodeURIComponent(value).replaceAll('%20', '+')]) if (forms.some(form => form.includes(needle))) found.push(value);
   }
-  if (forms.some(form => /curl|hub\.challenge|hub\.verify_token|"data"|callback_url|override_callback_uri|webhook_configuration/.test(form))) found.push('command or JSON');
   return [...new Set(found)];
 }
 
-const REPAIR_PAGE = 'https://cybernative.ai/services/automation-repair/?ref=ce6';
-const REPAIR_SUBJECT = 'Workflow repair: WhatsApp webhook check';
-const REPAIR_MAILTO = `mailto:hello@cybernative.ai?subject=${encodeURIComponent(REPAIR_SUBJECT)}&body=${encodeURIComponent('What the workflow should do:\n\n\nWhat happens instead:\n\n\nRemove credentials from the workflow export before you attach it. Use redacted or made-up records. Never send tokens or keys.')}`;
-function repairLeaks(href) {
-  const forms = [href, decodeURIComponent(href)];
-  const found = [];
-  for (const value of Object.values(C)) {
-    for (const needle of [value, encodeURIComponent(value), encodeURIComponent(value).replaceAll('%20', '+')]) if (forms.some(form => form.includes(needle))) found.push(value);
-  }
-  if (forms.some(form => /curl|hub\.challenge|hub\.verify_token|"data"|callback_url|override_callback_uri|webhook_configuration|https?:\/\//.test(form))) found.push('command, JSON or URL');
-  return [...new Set(found)];
+// The page once asked for a public issue and offered a paid repair by email. Neither exists any more.
+async function assertNoInvitation(page) {
+  assert.equal(await page.locator('a[href*="/issues"], a[href*="/services/"], a[href^="mailto:"], #feedback, #repair').count(), 0, 'no issue, service or email link');
+  assert.doesNotMatch(await page.innerText('body'), /find your problem\?|still stuck|we can repair|pay nothing|redacted samples|report a wrong result/i);
 }
 
-async function feedbackFor(input, mode) {
+const LAYER_NAMES = { 1: 'Callback URL', 2: 'WABA app link', 3: 'App webhook subscription', 4: 'Phone number' };
+const PHONE_QUERY = '?fields=display_phone_number,verified_name,status,platform_type,code_verification_status,webhook_configuration';
+const flat = text => text.replace(/\s+/g, '');
+
+// The exact reads token mode may make. It stops at the first broken layer, and judges a WABA override only after the phone read.
+function expectedReads(name, id) {
+  const reads = [`${C.waba}/subscribed_apps`, `${C.phone}${PHONE_QUERY}`, `${C.waba}/phone_numbers`].map(path => `https://graph.facebook.com/v25.0/${path}`);
+  if (id === 1) return [];
+  return [2, 3].includes(id) && name !== 'WABA override to another URL' ? reads.slice(0, 1) : reads;
+}
+
+async function resultFor(input, mode, inspect) {
   const context = await browser.newContext();
   const page = await context.newPage();
+  await recordStorage(page);
   const { responses } = input;
+  const requests = [];
   const graphBody = path => path.endsWith('/subscribed_apps') ? responses.wabaApps : path.endsWith('/phone_numbers') ? responses.wabaPhones : responses.phone;
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
@@ -366,6 +342,8 @@ async function feedbackFor(input, mode) {
   });
   try {
     await page.goto(origin, { waitUntil: 'networkidle' });
+    page.on('request', request => requests.push({ method: request.method(), url: decodeURIComponent(request.url()), authorization: request.headers().authorization }));
+    await assertNoInvitation(page);
     await page.fill('#waba-id', input.wabaId);
     await page.fill('#app-id', input.appId);
     await page.fill('#phone-id', input.phoneNumberId);
@@ -383,54 +361,48 @@ async function feedbackFor(input, mode) {
     await page.click('#verify-toggle');
     await page.fill('#verify-token', C.verify);
     await page.getByRole('button', { name: 'Find the broken layer' }).click();
-    await page.waitForSelector('#feedback:not([hidden])', { timeout: 5000 });
-    return {
-      summary: (await page.innerText('#summary')).split('\n')[0], yes: await page.getAttribute('#feedback-yes', 'href'), no: await page.getAttribute('#feedback-no', 'href'),
-      repairVisible: await page.isVisible('#repair'), mail: await page.getAttribute('#repair-mail', 'href'), repairPage: await page.getAttribute('#repair-page', 'href'),
-    };
+    await page.locator('#results > .row').first().waitFor({ timeout: 5000 });
+    await inspect(page, context, requests);
   } finally { await context.close(); }
 }
 
-for (const { name, input } of canaryCases) {
+for (const { name, input, expected } of canaryCases) {
   for (const mode of ['paste', 'token']) {
-    test(`feedback and repair links carry no canary: ${name} [${mode}]`, async t => {
-      const result = await feedbackFor(input, mode);
-      t.diagnostic(`${name} [${mode}] -> ${result.summary}`);
-      for (const href of [result.yes, result.no]) assert.deepEqual(feedbackLeaks(href), [], `leak in ${href}`);
-      assert.equal(result.repairVisible, true, 'the repair route is shown after every result');
-      assert.deepEqual(repairLeaks(result.mail), [], `leak in the repair mailto ${result.mail}`);
-      assert.equal(result.mail, REPAIR_MAILTO, 'the repair mailto is fixed text only');
-      assert.equal(result.repairPage, REPAIR_PAGE);
+    test(`verdict, fix and evidence, with no invitation and no leak: ${name} [${mode}]`, async () => {
+      await resultFor(input, mode, async (page, context, requests) => {
+        // The verdict the fixture expects, not the one the page reports.
+        const word = expected.status === 'not checked' ? 'Cannot check' : 'Broken at';
+        const verdict = expected.id === null ? ALL_CLEAR : `${word} layer ${expected.id}: ${LAYER_NAMES[expected.id]}`;
+        assert.equal((await page.innerText('#summary')).split('\n')[0], verdict);
+        assert.equal(await page.locator('#results > .row').count(), 5, 'all five layers are listed');
+        assert.equal(await page.locator('.one-fix').count(), expected.id === null ? 0 : 1, 'one fix when a layer blocks, none otherwise');
+        if (expected.id === null) {
+          assert.ok(await page.locator('#results details pre').count() > 0, 'evidence is available');
+        } else {
+          const row = page.locator('#results .row.first');
+          assert.equal(await row.getAttribute('data-layer'), String(expected.id), 'the blocking layer is marked');
+          assert.ok((await row.locator('.row-msg').innerText()).includes(expected.message), 'the row says what is wrong');
+          const { fix, evidence } = firstBlocking(check(input));
+          const [advice, command] = fix.split(/,? or run: (?=curl )/);
+          const shown = flat(await page.locator('.one-fix').evaluate(node => node.textContent));
+          for (const part of [advice, command]) if (part) assert.ok(shown.includes(flat(part)), `the fix shows: ${part}`);
+          if (evidence !== null && evidence !== undefined) {
+            assert.equal(await row.locator('details pre').isVisible(), true, 'the blocking layer shows its evidence');
+            assert.equal(await row.locator('details pre').textContent(), typeof evidence === 'string' ? evidence : JSON.stringify(evidence, null, 2));
+          }
+        }
+        await assertNoInvitation(page);
+        const hrefs = await page.locator('a[href]').evaluateAll(links => links.map(link => link.href));
+        // Links into Meta's own Graph API Explorer name the account the visitor typed. Nothing else may.
+        const ids = [C.waba, C.app, C.phone];
+        for (const href of hrefs) {
+          const allowed = href.startsWith('https://developers.facebook.com/tools/explorer/') ? ids : [];
+          assert.deepEqual(linkLeaks(href).filter(value => !allowed.includes(value)), [], `leak in ${href}`);
+        }
+        const reads = mode === 'paste' ? [] : expectedReads(name, expected.id);
+        assert.deepEqual(requests, reads.map(url => ({ method: 'GET', url, authorization: `Bearer ${C.token}` })), 'only the pinned reads, with the token only in the header');
+        await assertNoStorage(page, context);
+      });
     });
   }
 }
-
-test('repair route: hidden before a result, then one quiet line after a fix and on cannot check', async () => {
-  const { context, page } = await newPage({ data: [] });
-  try {
-    assert.equal(await page.isVisible('#repair'), false, 'no repair route before a check runs');
-    await page.fill('#waba-json', '{"data": []}');
-    await page.getByRole('button', { name: 'Find the broken layer' }).click();
-    await page.getByText('Broken at layer 2', { exact: false }).waitFor();
-    assert.equal(await page.isVisible('.one-fix'), true);
-    assert.equal(await page.isVisible('#repair'), true, 'shown after a fix');
-    const order = await page.evaluate(() => ['#summary', '#fix', '#feedback', '#repair'].map(sel => document.querySelector(sel)).every((node, i, all) => !i || all[i - 1].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING));
-    assert.ok(order, 'the repair route comes after the verdict, the fix and the feedback question');
-    const text = await page.innerText('#repair');
-    assert.match(text, /reproduce the failure first, and if we can’t, you pay nothing/);
-    assert.match(text, /fixed price and an acceptance test that passes on your side/);
-    assert.match(text, /never tokens or keys/);
-    assert.match(text, /Meta-side causes, such as an account in review or a disabled number, are outside repair/);
-    assert.doesNotMatch(text, /\$|\bdays?\b|hours?|guarantee/i, 'no price or time promise');
-    assert.equal(await page.getAttribute('#repair-mail', 'href'), REPAIR_MAILTO);
-    assert.equal(new URL(await page.getAttribute('#repair-mail', 'href')).searchParams.get('subject'), REPAIR_SUBJECT);
-    assert.equal(await page.getAttribute('#repair-page', 'href'), REPAIR_PAGE);
-    assert.equal(await page.getAttribute('#repair-page', 'target'), '_blank', 'the result stays open');
-
-    await page.fill('#waba-json', '{"error": {"code": 190, "message": "Invalid OAuth access token."}}');
-    await page.getByRole('button', { name: 'Find the broken layer' }).click();
-    await page.getByText('Cannot check layer 2', { exact: false }).waitFor();
-    assert.equal(await page.isVisible('#repair'), true, 'shown on cannot check');
-    assert.equal(await page.getAttribute('#repair-mail', 'href'), REPAIR_MAILTO);
-  } finally { await context.close(); }
-});

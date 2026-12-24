@@ -118,8 +118,6 @@ test('recorded example: one click reaches the layer 3 repair with no request and
     assert.deepEqual(state, { local: 0, session: 0, cookies: '' });
     assert.equal(await page.isVisible('#recorded-tag'), true);
     assert.equal(await page.isVisible('#recorded-note'), true);
-    assert.equal(await page.isVisible('#feedback'), false, 'no feedback issue for a recorded example');
-    assert.equal(await page.isVisible('#repair'), false);
     assert.equal(await page.inputValue('#waba-id'), '1001');
     assert.equal(await page.isChecked('input[name="mode"][value="paste"]'), true);
     assert.equal(await page.inputValue('#user-token'), '');
@@ -163,7 +161,6 @@ test('recorded example replaces typed entries only after an explicit choice', as
     await page.getByRole('button', { name: 'Find the broken layer' }).click();
     await page.getByText(ALL_CLEAR, { exact: false }).waitFor();
     assert.equal(await page.isVisible('#recorded-tag'), false);
-    assert.equal(await page.isVisible('#feedback'), true);
     // Clear the form empties everything the example filled.
     await page.click('#load-example');
     await page.click('#example-replace');
@@ -246,7 +243,7 @@ test('clear the form after a result returns the result to neutral, and the examp
     assert.equal(await page.locator('#results > *').count(), 0, 'no layer rows');
     assert.equal(await page.locator('.seg-link').count(), 0);
     assert.equal(await page.locator('.path .is-idle').count(), 5);
-    for (const id of ['recorded-tag', 'recorded-note', 'feedback', 'repair', 'form-error']) assert.equal(await page.isVisible(`#${id}`), false, `#${id} hidden`);
+    for (const id of ['recorded-tag', 'recorded-note', 'form-error']) assert.equal(await page.isVisible(`#${id}`), false, `#${id} hidden`);
     assert.equal(await page.inputValue('#waba-id'), '');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'waba-id');
     await page.click('#load-example');
@@ -259,7 +256,7 @@ test('clear the form after a result returns the result to neutral, and the examp
   } finally { await context.close(); }
 });
 
-test('first screen: an example result, the maker and Source on GitHub; the weekly email is linked in the footer', async () => {
+test('first screen: an example result, the maker and Source on GitHub; the Breakage Calendar is linked in the footer', async () => {
   const { check, firstBlocking } = await import('../engine.js');
   const real = firstBlocking(check(RECORDED_EXAMPLE));
   for (const width of [390, 1440]) {
@@ -285,8 +282,11 @@ test('first screen: an example result, the maker and Source on GitHub; the weekl
       assert.ok(makerBox.y + makerBox.height <= page.viewportSize().height, 'maker line on the first screen');
       assert.equal(await page.textContent('.site-header .source'), 'Source on GitHub');
       assert.equal(await page.isVisible('.site-header .source'), true);
-      const email = page.locator('.site-footer a', { hasText: 'Get the weekly email: what breaks next' });
-      assert.equal(await email.getAttribute('href'), 'https://cybernative.ai/breakage-calendar/#wbn-email-calendar');
+      assert.doesNotMatch(await page.content(), /weekly(\s|&nbsp;)+e-?mail|wbn-email/i, 'the weekly email closed on 14 November 2026');
+      const calendar = page.locator('.site-footer a', { hasText: 'Breakage Calendar' });
+      assert.equal(await calendar.textContent(), 'Breakage Calendar: dated changes that break software');
+      assert.equal(await calendar.getAttribute('href'), 'https://cybernative.ai/breakage-calendar/');
+      assert.deepEqual(await page.locator('.site-footer p.links a').allTextContents(), ['Breakage Calendar: dated changes that break software', 'Source on GitHub']);
       assert.equal(await page.locator('form, input').filter({ has: page.locator('xpath=ancestor::footer') }).count(), 0);
       assert.equal(await page.locator('.site-footer form').count(), 0, 'a link, not a form');
     } finally { await context.close(); }
